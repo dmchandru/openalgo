@@ -122,23 +122,64 @@ def map_gtt_book(gtt_data, include_history=False):
                     "price": order.get("price", 0),
                     "pricetype": order.get("order_type", "LIMIT"),
                     "product": order.get("product", ""),
+                    "triggered_order_id": _child_order_id(order),
                 }
             )
 
-        normalised.append(
-            {
-                "trigger_id": str(gtt.get("id", "")),
-                "trigger_type": gtt.get("type", ""),
-                "status": gtt.get("status", ""),
-                "symbol": oa_symbol or br_symbol,
-                "exchange": exchange,
-                "trigger_prices": condition.get("trigger_values", []),
-                "last_price": condition.get("last_price", 0),
-                "legs": legs,
-                "created_at": gtt.get("created_at", ""),
-                "updated_at": gtt.get("updated_at", ""),
-                "expires_at": gtt.get("expires_at", ""),
-            }
-        )
-
+        status, rejection_reason = _book_status(gtt)
+        row = {
+            "trigger_id": str(gtt.get("id", "")),
+            "trigger_type": gtt.get("type", ""),
+            "status": status,
+            "symbol": oa_symbol or br_symbol,
+            "exchange": exchange,
+            "trigger_prices": condition.get("trigger_values", []),
+            "last_price": condition.get("last_price", 0),
+            "legs": legs,
+            "created_at": gtt.get("created_at", ""),
+            "updated_at": gtt.get("updated_at", ""),
+            "expires_at": gtt.get("expires_at", ""),
+        }
+        if rejection_reason:
+            row["rejection_reason"] = rejection_reason
+        normalised.append(row)
     return normalised
+
+
+def _order_result(order):
+    """Kite's report of the order a fired GTT leg placed: ``orders[i].result.order_result``, or {}."""
+    result = (order or {}).get("result") or {}
+    return (result.get("order_result") or {}) if isinstance(result, dict) else {}
+
+
+def _child_order_id(order):
+    """The id of the order this leg placed when the GTT fired, so a caller can follow its fill.
+
+    Kite fills ``result`` only on the leg that fired; an order it could not place carries
+    ``status: failed`` and an empty id. Either way there is no order to follow: None.
+    """
+    order_result = _order_result(order)
+    order_id = str(order_result.get("order_id") or "")
+    if order_id and (order_result.get("status") or "success").lower() == "success":
+        return order_id
+    return None
+
+
+def _book_status(gtt):
+    """(status, rejection_reason) for the book.
+
+    ``deleted`` is how Kite records a GTT cancelled through the API; it is listed as
+    ``cancelled``, the word ``cancelgttorder`` and every other broker use. A GTT that fired but
+    whose order Kite could not place is listed as ``rejected`` with Kite's reason: the position
+    it protected is still held and nothing protects it any more.
+    """
+    status = (gtt.get("status") or "").lower()
+    if status == "deleted":
+        return "cancelled", ""
+    if status == "triggered":
+        orders = gtt.get("orders") or []
+        results = [_order_result(o) for o in orders if (o or {}).get("result")]
+        if results and not any(_child_order_id(o) for o in orders):
+            reason = next((r.get("rejection_reason") for r in results if r.get("rejection_reason")), "")
+            return "rejected", reason or "The broker could not place the order this GTT triggered."
+    return status, ""
